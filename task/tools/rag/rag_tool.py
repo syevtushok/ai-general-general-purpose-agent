@@ -5,7 +5,7 @@ import faiss
 import numpy as np
 from aidial_client import AsyncDial
 from aidial_sdk.chat_completion import Message, Role
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from sentence_transformers import SentenceTransformer
 
 from task.tools.base import BaseTool
@@ -15,6 +15,13 @@ from task.utils.dial_file_conent_extractor import DialFileContentExtractor
 
 # TODO: provide system prompt for Generation step
 _SYSTEM_PROMPT = """
+You are a highly intelligent assistant specialized in retrieving and synthesizing information from 
+provided document excerpts to answer user queries accurately and concisely. 
+Use the context given to generate clear, relevant, and informative responses.
+Your responses should be well-structured and easy to understand, ensuring that the user receives the most pertinent information related to their question.
+When formulating your answers, strictly adhere to the information contained within the provided document excerpts.
+If the provided context does not contain sufficient information to answer the question, respond with:
+"I'm sorry, but the provided document does not contain enough information to answer your question."
 """
 
 
@@ -39,31 +46,57 @@ class RagTool(BaseTool):
         #   - chunk_overlap=50
         #   - length_function=len
         #   - separators=["\n\n", "\n", ". ", " ", ""]
-        raise NotImplementedError()
+        self.endpoint = endpoint
+        self.deployment_name = deployment_name
+        self.document_cache = document_cache
+        self.model = SentenceTransformer(model_name_or_path='all-MiniLM-L6-v2')
+        self.text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=500,
+            chunk_overlap=50,
+            length_function=len,
+            separators=["\n\n", "\n", ". ", " ", ""]
+        )
 
     @property
     def show_in_stage(self) -> bool:
         # TODO: set as False since we will have custom variant of representation in Stage
-        raise NotImplementedError()
+        return False
 
     @property
     def name(self) -> str:
         # TODO: provide self-descriptive name
-        raise NotImplementedError()
+        return "rag_tool"
 
     @property
     def description(self) -> str:
         # TODO: provide tool description that will help LLM to understand when to use this tools and cover 'tricky'
         #  moments (not more 1024 chars)
-        raise NotImplementedError()
+        return (
+            "Tool for performing semantic search on documents to find and answer questions based on relevant content. "
+            "Supports various file types including PDF, TXT, CSV, and HTML. "
+            "Ideal for users needing to extract information and generate responses from large documents by leveraging "
+            "advanced retrieval-augmented generation techniques."
+        )
 
     @property
     def parameters(self) -> dict[str, Any]:
         # TODO: provide tool parameters JSON Schema:
         #  - request is string, description: "The search query or question to search for in the document", required
         #  - file_url is string, required
-        raise NotImplementedError()
-
+        return {
+            "type": "object",
+            "properties": {
+                "request": {
+                    "type": "string",
+                    "description": "The search query or question to search for in the document.",
+                },
+                "file_url": {
+                    "type": "string",
+                    "description": "URL of the document to perform semantic search on.",
+                },
+            },
+            "required": ["request", "file_url"],
+        }
 
     async def _execute(self, tool_call_params: ToolCallParams) -> str | Message:
         #TODO:
@@ -98,8 +131,65 @@ class RagTool(BaseTool):
         #   - stream response to stage (user in real time will be able to see what the LLM responding while Generation step)
         #   - collect all content (we need to return it as tool execution result)
         # 19. return collected content
-        raise NotImplementedError()
+        arguments = json.loads(tool_call_params.tool_call.function.arguments)
+        request: str = arguments.get("request", "")
+        file_url: str = arguments.get("file_url", "")
+        stage = tool_call_params.stage
+        if stage:
+            stage.append_content("## Request arguments: \n")
+            stage.append_content(f"**Request**: {request}\n\r")
+            stage.append_content(f"**File URL**: {file_url}\n\r")
+        cache_document_key = f"{tool_call_params.conversation_id}:{file_url}"
+        cached_data = self.document_cache.get(cache_document_key)
+        if cached_data:
+            index, chunks = cached_data
+        else:
+            extractor = DialFileContentExtractor(endpoint=self.endpoint, api_key=tool_call_params.api_key)
+            text_content = extractor.extract_text(file_url=file_url)
+            if not text_content:
+                if stage:
+                    stage.append_content("Error: File content not found.\n\r")
+                return "Error: File content not found."
+            chunks = self.text_splitter.split_text(text_content)
+            embeddings = self.model.encode(chunks)
+            index = faiss.IndexFlatL2(384)
+            index.add(np.array(embeddings, dtype='float32'))
+            self.document_cache.set(cache_document_key, index, chunks)
+        query_embedding = np.array(self.model.encode([request]), dtype='float32')
+        distances, indices = index.search(query_embedding, k=3)
+        retrieved_chunks = [chunks[idx] for idx in indices[0]]
+        augmented_prompt = self.__augmentation(request, retrieved_chunks)
+        if stage:
+            stage.append_content("## RAG Request: \n")
+            stage.append_content(f"```text\n\r{augmented_prompt}\n\r```\n\r")
+            stage.append_content("## Response: \n")
+        dial_client = AsyncDial(base_url=self.endpoint, api_version="2025-01-01-preview")
+        messages = [
+            {"role": Role.SYSTEM.value, "content": _SYSTEM_PROMPT},
+            {"role": Role.USER.value, "content": augmented_prompt},
+        ]
+        stream = dial_client.chat.completions.create(
+            messages=messages,
+            deployment_name=self.deployment_name,
+            stream=True,
+        )
+        collected_content = ""
+        async for chunk in stream:
+            if chunk.choices and len(chunk.choices) > 0:
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    collected_content += delta.content
+                    if tool_call_params.stage:
+                        await tool_call_params.stage.append_content(delta.content)
+        return collected_content
 
     def __augmentation(self, request: str, chunks: list[str]) -> str:
-        #TODO: make prompt augmentation
-        raise NotImplementedError()
+        # TODO: make prompt augmentation
+        context = "\n\n".join(chunks)
+        augmented_prompt = (
+            f"Use the following document excerpts to answer the question.\n\n"
+            f"Document Excerpts:\n{context}\n\n"
+            f"Question: {request}\n\n"
+            f"Answer:"
+        )
+        return augmented_prompt

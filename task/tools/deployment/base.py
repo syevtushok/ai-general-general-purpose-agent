@@ -42,4 +42,39 @@ class DeploymentTool(BaseTool, ABC):
         # 6. Collect content and it to stage, also, collect custom_content -> attachments and if they are present add
         #    them to stage as attachment as well
         # 7. Return Message with tool role, content, custom_content and tool_call_id
-        raise NotImplementedError()
+        arguments = json.loads(tool_call_params.tool_call.function.arguments)
+        prompt: StrictStr = arguments.get("prompt", "")
+        if "prompt" in arguments:
+            del arguments["prompt"]
+        dial_client = AsyncDial(base_url=self.endpoint, api_version="2025-01-01-preview")
+        messages = []
+        if system_prompt := getattr(self, "system_prompt", None):
+            messages.append({"role": Role.SYSTEM.value, "content": system_prompt})
+        messages.append({"role": Role.USER.value, "content": prompt})
+        stream = dial_client.chat.completions.create(
+            messages=messages,
+            deployment_name=self.deployment_name,
+            extra_body={"custom_fields": arguments},
+            stream=True,
+            **self.tool_parameters,
+        )
+        collected_content = ""
+        custom_content: CustomContent | None = None
+        async for chunk in stream:
+            if chunk.choices and len(chunk.choices) > 0:
+                delta = chunk.choices[0].delta
+                if delta.content:
+                    collected_content += delta.content
+                    if tool_call_params.stage:
+                        await tool_call_params.stage.append_content(delta.content)
+                if delta.custom_content:
+                    custom_content = delta.custom_content
+                    if custom_content.attachments and tool_call_params.stage:
+                        for attachment in custom_content.attachments:
+                            await tool_call_params.stage.add_attachment(attachment)
+        return Message(
+            role=Role.TOOL,
+            content=collected_content,
+            custom_content=custom_content,
+            tool_call_id=tool_call_params.tool_call.id,
+        )
